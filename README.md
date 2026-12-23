@@ -4,14 +4,14 @@ A small hearing test with automatic correction for the Raspberry Pi. It plays te
 
 > **This is a hobby project, not a medical device.** It does not replace a hearing test by an audiologist or doctor. Start with a low volume and be careful with boosted frequencies.
 
-The user interface is currently in German.
+The user interface is available in English and German; switch with **DE / EN** at the top of the window. The choice is saved.
 
 ![Start screen](Pictures/Start-screen-hoertest.png)
 
 ## How it works
 
 1. Choose the left or right ear.
-2. For each of the 12 frequencies (100 Hz to 8 kHz), press **Start**, move the slider to the quietest level you can still hear and press **Hörbar** (audible).
+2. For each of the 12 frequencies (100 Hz to 8 kHz), press **Start**, move the slider to the quietest level you can still hear and press **Audible**.
 3. When both ears are complete, a chart shows both hearing profiles.
 4. Pick the reference ear. The other ear is corrected towards it: a smoothed broadband boost plus a fine correction per band. The overall level is lowered first to keep headroom.
 5. The result is written to the CamillaDSP configuration and shown in a second chart.

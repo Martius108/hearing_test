@@ -10,6 +10,7 @@ import math
 import re
 import sys
 import subprocess
+import os
 
 # Fixed audio parameters
 SAMPLERATE = 48000
@@ -19,6 +20,51 @@ CONFIG_PATH = "/home/pi/camilladsp/configs/hifiberry.yml"
 LOSS_THRESHOLD_DB = -40.0
 MIRROR_SCALE = 0.6
 MAX_REF_MIRROR_DB = 9.0
+LANG_PATH = os.path.expanduser("~/.hoertest_lang")
+
+# All texts shown in the windows
+TEXTS = {
+    "en": {
+        "title": "Hearing Test with Auto Correction", "channel": "Channel:", "language": "Language:",
+        "left": "Left", "right": "Right", "heard": "✔ Audible",
+        "audio_error": "Audio error: {msg}", "audio_error_in": "Audio error ({context}): {msg}",
+        "no_device": "No suitable output device found. Please check ALSA/PipeWire.",
+        "playing": "{freq} Hz playing ({channel})", "stopped": "Tone stopped",
+        "saved": "✔ {freq} Hz saved for {channel} at {db:.1f} dB",
+        "frequency": "Frequency (Hz)", "threshold": "Hearing threshold (dB)", "profile": "Hearing profile",
+        "loss_zone": "Hearing loss zone", "expected": "Expected range",
+        "ref_left": "Use left as reference", "ref_right": "Use right as reference",
+        "original": "{side} (original)", "corrected": "{side} (corrected)",
+        "compare_title": "Thresholds: original vs. corrected (reference: {side})",
+        "base_boost": "Base boost (broadband)", "fine": "Fine correction", "total": "Total correction",
+        "gains_title": "Filter gains (applied to: {side})",
+    },
+    "de": {
+        "title": "Hörtest für Autokorrektur", "channel": "Kanal:", "language": "Sprache:",
+        "left": "Links", "right": "Rechts", "heard": "✔ Hörbar",
+        "audio_error": "Audiofehler: {msg}", "audio_error_in": "Audiofehler ({context}): {msg}",
+        "no_device": "Kein passendes Ausgabegerät gefunden. Bitte ALSA/PipeWire prüfen.",
+        "playing": "{freq} Hz läuft ({channel})", "stopped": "Ton gestoppt",
+        "saved": "✔ {freq} Hz gespeichert für {channel} bei {db:.1f} dB",
+        "frequency": "Frequenz (Hz)", "threshold": "Hörschwelle (dB)", "profile": "Hörprofil",
+        "loss_zone": "Hörverlust-Zone", "expected": "Erwarteter Bereich",
+        "ref_left": "Links als Referenz", "ref_right": "Rechts als Referenz",
+        "original": "{side} (original)", "corrected": "{side} (korrigiert)",
+        "compare_title": "Schwellen: Original vs. Korrektur (Referenz: {side})",
+        "base_boost": "Grundanhebung (Breitband)", "fine": "Feinkorrektur", "total": "Gesamtkorrektur",
+        "gains_title": "Filter-Gains (angewendet: {side})",
+    },
+}
+
+
+def load_language(path=LANG_PATH):
+    """Return the saved UI language, English if nothing valid is stored."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            lang = f.read().strip()
+    except OSError:
+        return "en"
+    return lang if lang in TEXTS else "en"
 
 
 def read_camilla_playback_device_token(config_path=CONFIG_PATH):
@@ -95,7 +141,7 @@ def resolve_output_device(preferred_hints=None, preferred_device_token=None):
     ]
 
     if not output_devices:
-        raise RuntimeError("Kein Audio-Ausgabegerät gefunden.")
+        raise RuntimeError("No audio output device found.")
 
     if preferred_device_token:
         token_l = preferred_device_token.lower()
@@ -143,7 +189,7 @@ def resolve_output_stream_settings(output_device_idx, preferred_samplerate=SAMPL
     dev = sd.query_devices(output_device_idx)
     max_out = int(dev.get("max_output_channels", 0))
     if max_out < 2:
-        raise RuntimeError("Ausgabegeraet hat weniger als 2 Kanaele; Stereo fuer Hoertest erforderlich.")
+        raise RuntimeError("Output device has fewer than 2 channels; the hearing test needs stereo.")
 
     dev_rate = int(dev.get("default_samplerate", 0) or 0)
     candidates = [
@@ -178,9 +224,9 @@ def resolve_output_stream_settings(output_device_idx, preferred_samplerate=SAMPL
         except Exception as e:
             errors.append(f"{ch}ch/{rate}Hz/{dtype}: {e}")
 
-    details = " | ".join(errors) if errors else "keine Details"
+    details = " | ".join(errors) if errors else "no details"
     raise RuntimeError(
-        "Kein kompatibler Stereo-Stream gefunden; bitte CamillaDSP/ALSA-Routing pruefen "
+        "No compatible stereo stream found; please check the CamillaDSP/ALSA routing "
         f"({details})."
     )
 
@@ -188,13 +234,13 @@ def resolve_output_stream_settings(output_device_idx, preferred_samplerate=SAMPL
 def resolve_output_stream_settings_for_refs(device_refs, preferred_samplerate=SAMPLERATE):
     """Try stream settings against multiple device refs (e.g. 'hw:2,0' first, then index)."""
     if not device_refs:
-        raise RuntimeError("Keine Device-Referenz zum Pruefen vorhanden.")
+        raise RuntimeError("No device reference to check.")
 
     all_errors = []
     for dev_ref in device_refs:
         try:
             pa_ref = resolve_device_ref_for_portaudio(dev_ref)
-            print(f"Pruefe Device-Ref: original={dev_ref} -> portaudio={pa_ref}")
+            print(f"Checking device ref: original={dev_ref} -> portaudio={pa_ref}")
             cfg = resolve_output_stream_settings(pa_ref, preferred_samplerate=preferred_samplerate)
             cfg["device_ref"] = pa_ref
             return cfg
@@ -246,17 +292,17 @@ def format_audio_error(context, exc, device_name="", stream_cfg=None):
 
     if pa_code == -9994:
         hint = (
-            "Hinweis: Sample-Format nicht unterstuetzt. "
-            "Pruefe CamillaDSP-Rate/Format gegen Stream-Config und ALSA-Device."
+            "Hint: sample format not supported. "
+            "Check the CamillaDSP rate/format against stream config and ALSA device."
         )
     elif pa_code == -9997:
-        hint = "Hinweis: Samplerate ungueltig/nicht unterstuetzt. Pruefe 48000 Hz in der gesamten Kette."
+        hint = "Hint: invalid/unsupported sample rate. Check for 48000 Hz along the whole chain."
     elif pa_code == -9998:
-        hint = "Hinweis: Device ungueltig/nicht verfuegbar. Pruefe, ob das erwartete HAT-Device aktiv ist."
+        hint = "Hint: invalid/unavailable device. Check that the expected HAT device is active."
     elif pa_code == -9985:
-        hint = "Hinweis: Device nicht verfuegbar. Pruefe, ob ein anderer Prozess das Device belegt."
+        hint = "Hint: device unavailable. Check whether another process is using it."
     elif pa_code is not None:
-        hint = f"Hinweis: PortAudio-Code {pa_code}."
+        hint = f"Hint: PortAudio code {pa_code}."
 
     if hint:
         return f"{header} | {hint}"
@@ -297,7 +343,7 @@ def log_audio_environment():
                 name = dev.get("name", "?")
                 print(f"  #{idx}: {name} | out={out_ch} | sr={sr} | hostapi={hostapi_idx}")
         if not found_out:
-            print("  (keine Output-Devices sichtbar)")
+            print("  (no output devices visible)")
     except Exception as e:
         print(f"Device query failed: {e}")
     print("=== End Audio Runtime Diagnostics ===")
@@ -305,7 +351,9 @@ def log_audio_environment():
 class HoertestApp:
     def __init__(self, master):
         self.master = master
-        self.master.title("Hörtest für Autokorrektur")
+        self.lang = tk.StringVar(value=load_language())
+        self.i18n_widgets = []  # (widget, text key), relabelled on language change
+        self.status = None
 
         self.gain_values = {}
         self.start_buttons = {}
@@ -328,11 +376,9 @@ class HoertestApp:
         self.init_audio()
 
         self.build_ui()
+        self.apply_language()
         if self.audio_setup_error:
-            self.status_label.config(
-                text=f"Audiofehler: {self.audio_setup_error}",
-                foreground="red",
-            )
+            self.set_status("audio_error", "red", msg=self.audio_setup_error)
         else:
             self.status_label.config(
                 text=(
@@ -343,8 +389,30 @@ class HoertestApp:
         if self.camilladsp_note:
             print(self.camilladsp_note)
 
-    def set_error_status(self, short_text):
-        self.status_label.config(text=short_text, foreground="red")
+    def tr(self, key, **values):
+        return TEXTS[self.lang.get()][key].format(**values)
+
+    def set_status(self, key, color="blue", **values):
+        self.status = (key, color, values)
+        if "channel" in values:
+            values = {**values, "channel": self.tr(values["channel"])}
+        self.status_label.config(text=self.tr(key, **values), foreground=color)
+
+    def apply_language(self):
+        self.master.title(self.tr("title"))
+        for widget, key in self.i18n_widgets:
+            widget.config(text=self.tr(key))
+        if self.status:
+            key, color, values = self.status
+            self.set_status(key, color, **values)
+
+    def change_language(self):
+        self.apply_language()
+        try:
+            with open(LANG_PATH, "w", encoding="utf-8") as f:
+                f.write(self.lang.get())
+        except OSError as exc:
+            print(f"Could not save the language: {exc}")
 
     def _camilla_run(self, *args):
         return subprocess.run(
@@ -359,7 +427,7 @@ class HoertestApp:
         try:
             state = self._camilla_run("is-active")
         except Exception as exc:
-            self.camilladsp_note = f"CamillaDSP-Pruefung fehlgeschlagen: {exc}"
+            self.camilladsp_note = f"CamillaDSP check failed: {exc}"
             return
 
         if state.returncode == 0 and state.stdout.strip() == "active":
@@ -367,21 +435,21 @@ class HoertestApp:
             try:
                 stop_res = self._camilla_run("stop")
             except Exception as exc:
-                self.camilladsp_note = f"CamillaDSP konnte nicht gestoppt werden: {exc}"
+                self.camilladsp_note = f"CamillaDSP could not be stopped: {exc}"
                 return
 
             if stop_res.returncode == 0:
                 self.camilladsp_auto_stopped = True
-                self.camilladsp_note = "CamillaDSP fuer den Hoertest automatisch gestoppt."
+                self.camilladsp_note = "CamillaDSP stopped automatically for the hearing test."
             else:
                 detail = (stop_res.stderr or stop_res.stdout).strip()
                 self.camilladsp_note = (
-                    "CamillaDSP laeuft weiter. Falls kein Ton kommt, bitte vor dem Hoertest "
-                    f"manuell stoppen. Detail: {detail or 'sudo ohne Passwort nicht erlaubt'}"
+                    "CamillaDSP is still running. If you hear no sound, stop it manually "
+                    f"before the test. Detail: {detail or 'sudo without password not allowed'}"
                 )
         elif state.returncode not in (0, 3):
             detail = (state.stderr or state.stdout).strip()
-            self.camilladsp_note = f"CamillaDSP-Status unklar: {detail}"
+            self.camilladsp_note = f"CamillaDSP state unclear: {detail}"
 
     def restore_camilladsp(self):
         if not self.camilladsp_auto_stopped:
@@ -390,9 +458,9 @@ class HoertestApp:
             start_res = self._camilla_run("start")
             if start_res.returncode != 0:
                 detail = (start_res.stderr or start_res.stdout).strip()
-                print(f"CamillaDSP konnte nicht automatisch gestartet werden: {detail}")
+                print(f"CamillaDSP could not be restarted automatically: {detail}")
         except Exception as exc:
-            print(f"CamillaDSP konnte nicht automatisch gestartet werden: {exc}")
+            print(f"CamillaDSP could not be restarted automatically: {exc}")
 
     def get_stream_cfg(self):
         return {
@@ -410,7 +478,7 @@ class HoertestApp:
             stream_cfg=self.get_stream_cfg(),
         )
         print(msg)
-        self.set_error_status(f"Audiofehler ({context}): {exc}")
+        self.set_status("audio_error_in", "red", context=context, msg=exc)
 
     def init_audio(self):
         try:
@@ -419,7 +487,7 @@ class HoertestApp:
 
             preferred_token = read_camilla_playback_device_token(CONFIG_PATH)
             if preferred_token:
-                print(f"CamillaDSP Playback-Device aus YAML: {preferred_token}")
+                print(f"CamillaDSP playback device from YAML: {preferred_token}")
 
             self.output_device_idx, self.output_device_name = resolve_output_device(
                 preferred_device_token=preferred_token
@@ -437,9 +505,9 @@ class HoertestApp:
             self.stream_samplerate = stream_cfg["samplerate"]
             self.stream_dtype = stream_cfg["dtype"]
             self.output_device_ref = stream_cfg.get("device_ref", self.output_device_idx)
-            print(f"Audio-Ausgabegerät ausgewählt: #{self.output_device_idx} - {self.output_device_name}")
+            print(f"Selected audio output device: #{self.output_device_idx} - {self.output_device_name}")
             print(
-                "Verwendete Stream-Konfiguration: "
+                "Stream configuration used: "
                 f"{self.stream_channels}ch, {self.stream_samplerate} Hz, {self.stream_dtype}, "
                 f"device_ref={self.output_device_ref}"
             )
@@ -450,15 +518,25 @@ class HoertestApp:
                 device_name=self.output_device_name,
                 stream_cfg=self.get_stream_cfg(),
             )
-            print(f"Audio-Initialisierung fehlgeschlagen: {self.audio_setup_error}")
+            print(f"Audio initialisation failed: {self.audio_setup_error}")
 
     # ---- UI ----
     def build_ui(self):
-        ttk.Label(self.master, text="Kanal:").grid(row=0, column=0, sticky="w", padx=6)
+        channel_label = ttk.Label(self.master)
+        channel_label.grid(row=0, column=0, sticky="w", padx=6)
+        self.i18n_widgets.append((channel_label, "channel"))
         for i, ch in enumerate(CHANNELS):
-            ttk.Radiobutton(self.master, text=ch.capitalize(), variable=self.selected_channel, value=ch).grid(
-                row=0, column=i + 1, sticky="w", padx=6
-            )
+            radio = ttk.Radiobutton(self.master, variable=self.selected_channel, value=ch)
+            radio.grid(row=0, column=i + 1, sticky="w", padx=6)
+            self.i18n_widgets.append((radio, ch))
+
+        language_label = ttk.Label(self.master)
+        language_label.grid(row=0, column=3, sticky="e", padx=6)
+        self.i18n_widgets.append((language_label, "language"))
+        for i, lang in enumerate(("de", "en")):
+            ttk.Radiobutton(
+                self.master, text=lang.upper(), variable=self.lang, value=lang, command=self.change_language
+            ).grid(row=0, column=4 + i, sticky="w", padx=6)
 
         for idx, freq in enumerate(FREQUENCIES):
             row = 1 + (idx // 6) * 4
@@ -474,7 +552,9 @@ class HoertestApp:
             btn.grid(row=row + 2, column=col, pady=2, sticky="ew")
             self.start_buttons[freq] = btn
 
-            btn_heard = ttk.Button(self.master, text="✔ Hörbar", command=lambda f=freq: self.save_threshold(f))
+
+            btn_heard = ttk.Button(self.master, command=lambda f=freq: self.save_threshold(f))
+            self.i18n_widgets.append((btn_heard, "heard"))
             btn_heard.grid(row=row + 3, column=col, pady=2, sticky="ew")
 
         # Let the content follow the window size
@@ -497,7 +577,7 @@ class HoertestApp:
     # ---- Audio ----
     def toggle_tone(self, freq):
         if self.output_device_idx is None:
-            self.set_error_status("Kein passendes Ausgabegeraet gefunden. Bitte ALSA/PipeWire pruefen.")
+            self.set_status("no_device", "red")
             return
 
         channel = self.selected_channel.get()
@@ -588,14 +668,14 @@ class HoertestApp:
 
         self.tone_thread = threading.Thread(target=stream_loop, daemon=True)
         self.tone_thread.start()
-        self.status_label.config(text=f"{freq} Hz läuft ({channel})")
+        self.set_status("playing", freq=freq, channel=channel)
 
     def stop_tone(self):
         if self.playing_freq is not None:
             self.stop_event.set()
             self.update_button_labels(None)
             self.playing_freq = None
-            self.status_label.config(text="Ton gestoppt")
+            self.set_status("stopped")
 
     # ---- Measure & plot ----
     def save_threshold(self, freq):
@@ -603,7 +683,7 @@ class HoertestApp:
         channel = self.selected_channel.get()
         dB = self.gain_values[freq].get()
         self.results[channel][freq] = round(dB, 1)
-        self.status_label.config(text=f"✔ {freq} Hz gespeichert für {channel} bei {dB:.1f} dB")
+        self.set_status("saved", freq=freq, channel=channel, db=dB)
         print(f"{channel}: {freq} Hz = {dB:.1f} dB")
         if all(f in self.results[channel] for f in FREQUENCIES):
             self.check_plot_ready()
@@ -615,15 +695,15 @@ class HoertestApp:
     def plot_results(self):
         _, ax = plt.subplots()
         plt.subplots_adjust(bottom=0.28)
-        ax.set_xlabel("Frequenz (Hz)", labelpad=2)
+        ax.set_xlabel(self.tr("frequency"), labelpad=2)
         x = FREQUENCIES
         y_left = [self.results["left"].get(f, None) for f in x]
         y_right = [self.results["right"].get(f, None) for f in x]
-        ax.plot(x, y_left, marker='o', label='Links')
-        ax.plot(x, y_right, marker='o', label='Rechts')
-        ax.set_xlabel("Frequenz (Hz)")
-        ax.set_ylabel("Hörschwelle (dB)")
-        ax.set_title("Hörprofil")
+        ax.plot(x, y_left, marker='o', label=self.tr("left"))
+        ax.plot(x, y_right, marker='o', label=self.tr("right"))
+        ax.set_xlabel(self.tr("frequency"))
+        ax.set_ylabel(self.tr("threshold"))
+        ax.set_title(self.tr("profile"))
         ax.invert_yaxis()
         ax.legend()
         ax.set_xscale("log")
@@ -631,8 +711,8 @@ class HoertestApp:
         ax.set_xticklabels(["100","250","500","750","1k","2k","3k","4k","5k","6k","7k","8k"])
         ax.axhspan(LOSS_THRESHOLD_DB, 0.0, color="#ffebee", alpha=0.5, zorder=0)
         ax.axhspan(-93.0, LOSS_THRESHOLD_DB, color="#e8f5e9", alpha=0.35, zorder=0)
-        ax.text(120, LOSS_THRESHOLD_DB + 2, "Hörverlust-Zone", color="#b71c1c", fontsize=9)
-        ax.text(120, -90, "Erwarteter Bereich", color="#1b5e20", fontsize=9)
+        ax.text(120, LOSS_THRESHOLD_DB + 2, self.tr("loss_zone"), color="#b71c1c", fontsize=9)
+        ax.text(120, -90, self.tr("expected"), color="#1b5e20", fontsize=9)
 
         def use_reference(channel):
             ref_side = channel
@@ -661,9 +741,9 @@ class HoertestApp:
             max_pos = max([baseline[c] + residual[c] for c in centers] + [0.0])
             headroom = round(max_pos + 3.0, 1)
             
-            print(f"Baseline (breitbandig) für {affected}: {baseline}")
-            print(f"Residual (Kamm) für {affected}: {residual}")
-            print(f"Headroom gesamt: {headroom} dB")
+            print(f"Baseline (broadband) for {affected}: {baseline}")
+            print(f"Residual (comb) for {affected}: {residual}")
+            print(f"Total headroom: {headroom} dB")
 
             try:
                 self.update_freqcomp_dual(
@@ -675,18 +755,18 @@ class HoertestApp:
                     n_bands=12,
                     headroom=headroom,
                 )
-                print(f"YAML aktualisiert: {CONFIG_PATH} (Seite: {affected})")
+                print(f"YAML updated: {CONFIG_PATH} (side: {affected})")
                 self.show_correction_plot(baseline, residual, ref_side=ref_side, affected_side=affected)
             except Exception as e:
-                print(f"Fehler beim YAML-Update: {e}")
+                print(f"YAML update failed: {e}")
 
         # Buttons at the bottom
         btn_ax1 = plt.axes([0.10, 0.10, 0.35, 0.05])
-        btn1 = Button(btn_ax1, "Links als Referenz")
+        btn1 = Button(btn_ax1, self.tr("ref_left"))
         btn1.on_clicked(lambda event: use_reference("left"))
 
         btn_ax2 = plt.axes([0.55, 0.10, 0.35, 0.05])
-        btn2 = Button(btn_ax2, "Rechts als Referenz")
+        btn2 = Button(btn_ax2, self.tr("ref_right"))
         btn2.on_clicked(lambda event: use_reference("right"))
 
         plt.show()
@@ -719,14 +799,14 @@ class HoertestApp:
         plt.subplots_adjust(hspace=0.26, bottom=0.08)
 
         # Panel 1: original vs. corrected (audiogram)
-        ax1.plot(centers, orig_left, marker="o", label="Links (original)")
-        ax1.plot(centers, orig_right, marker="o", label="Rechts (original)")
+        ax1.plot(centers, orig_left, marker="o", label=self.tr("original", side=self.tr("left")))
+        ax1.plot(centers, orig_right, marker="o", label=self.tr("original", side=self.tr("right")))
         if affected_side == "left":
-            ax1.plot(centers, corr_left, marker="o", linestyle="--", linewidth=2.0, label="Links (korrigiert)")
+            ax1.plot(centers, corr_left, marker="o", linestyle="--", linewidth=2.0, label=self.tr("corrected", side=self.tr("left")))
         else:
-            ax1.plot(centers, corr_right, marker="o", linestyle="--", linewidth=2.0, label="Rechts (korrigiert)")
-        ax1.set_title(f"Schwellen: Original vs. Korrektur (Referenz: {ref_side})")
-        ax1.set_ylabel("Hörschwelle (dB)")
+            ax1.plot(centers, corr_right, marker="o", linestyle="--", linewidth=2.0, label=self.tr("corrected", side=self.tr("right")))
+        ax1.set_title(self.tr("compare_title", side=self.tr(ref_side)))
+        ax1.set_ylabel(self.tr("threshold"))
         ax1.invert_yaxis()
 
         # Shade the hearing zones
@@ -736,12 +816,11 @@ class HoertestApp:
         ax1.legend(loc="best")
 
         # Panel 2: filter gains (show what the filters do)
-        ax2.plot(centers, baseline_list, marker="s", label="Grundanhebung (Breitband)")
-        ax2.plot(centers, residual_list, marker="^", label="Feinkorrektur")
-        ax2.plot(centers, net_list, marker="o", linewidth=2.0, label="Gesamtkorrektur")
-        side_txt = "links" if affected_side == "left" else "rechts"
-        ax2.set_title(f"Filter-Gains (angewendet {side_txt})")
-        ax2.set_xlabel("Frequenz (Hz)")
+        ax2.plot(centers, baseline_list, marker="s", label=self.tr("base_boost"))
+        ax2.plot(centers, residual_list, marker="^", label=self.tr("fine"))
+        ax2.plot(centers, net_list, marker="o", linewidth=2.0, label=self.tr("total"))
+        ax2.set_title(self.tr("gains_title", side=self.tr(affected_side)))
+        ax2.set_xlabel(self.tr("frequency"))
         ax2.set_ylabel("Gain (dB)")
         ax2.grid(True, alpha=0.3)
         ax2.legend(loc="best")
@@ -752,7 +831,7 @@ class HoertestApp:
             ax.set_xscale("log")
             ax.set_xticks(centers)
             ax.set_xlim(min(centers) * 0.95, max(centers) * 1.05)
-        ax2.set_xlabel("Frequenz (Hz)")
+        ax2.set_xlabel(self.tr("frequency"))
         ax2.set_xticklabels(labels)
         ax1.tick_params(labelbottom=True)
         ax1.set_xticklabels(labels)
@@ -928,7 +1007,7 @@ class HoertestApp:
             yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
 
         print(
-            f"YAML geschrieben: Baseline->AvgBoost_L/AvgBoost_R (GEQ), Residual->FreqComp_{'L' if affected_side=='left' else 'R'}, "
+            f"YAML written: Baseline->AvgBoost_L/AvgBoost_R (GEQ), Residual->FreqComp_{'L' if affected_side=='left' else 'R'}, "
             f"Headroom: {headroom} dB"
         )
 
