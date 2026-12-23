@@ -1,0 +1,50 @@
+# hearing_test
+
+A small hearing test with automatic correction for the Raspberry Pi. It plays test tones, records your hearing threshold for each ear and writes a matching equalizer setup into [CamillaDSP](https://github.com/HEnquist/camilladsp).
+
+> **This is a hobby project, not a medical device.** It does not replace a hearing test by an audiologist or doctor. Start with a low volume and be careful with boosted frequencies.
+
+The user interface is currently in German.
+
+![Start screen](Pictures/Start-screen-hoertest.png)
+
+## How it works
+
+1. Choose the left or right ear.
+2. For each of the 12 frequencies (100 Hz to 8 kHz), press **Start**, move the slider to the quietest level you can still hear and press **Hörbar** (audible).
+3. When both ears are complete, a chart shows both hearing profiles.
+4. Pick the reference ear. The other ear is corrected towards it: a smoothed broadband boost plus a fine correction per band. The overall level is lowered first to keep headroom.
+5. The result is written to the CamillaDSP configuration and shown in a second chart.
+
+CamillaDSP is stopped automatically during the test and started again when you close the window.
+
+## Requirements
+
+- Raspberry Pi with Raspberry Pi OS (desktop)
+- Stereo audio HAT, e.g. HiFiBerry, and headphones
+- CamillaDSP running as a systemd service named `camilladsp`
+- Passwordless `sudo` for `systemctl` on that service (otherwise stop and start it by hand)
+
+## Installation
+
+```bash
+sudo apt install python3-venv python3-tk libportaudio2
+python3 -m venv ~/venv-hoertest
+~/venv-hoertest/bin/pip install -r requirements.txt
+mkdir -p ~/hoertest ~/camilladsp/configs
+cp hoertest/hoertest_gui.py ~/hoertest/
+cp camilladsp/configs/hifiberry.example.yml ~/camilladsp/configs/hifiberry.yml
+cp Desktop/hoertest.desktop ~/Desktop/
+```
+
+Check `device:` in the YAML file (find yours with `aplay -l`). The paths assume the user `pi`; adjust `CONFIG_PATH` in the script and `Exec=` in the desktop file if yours differs.
+
+## Run
+
+```bash
+~/venv-hoertest/bin/python ~/hoertest/hoertest_gui.py
+```
+
+## Deutsch
+
+Ein kleiner Hörtest mit automatischer Korrektur für den Raspberry Pi: Testtöne abspielen, Hörschwelle je Ohr messen und daraus einen Equalizer für CamillaDSP erzeugen. Kein Medizinprodukt, ersetzt keine Untersuchung.

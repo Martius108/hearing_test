@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=Hoertest
+Exec=/home/pi/venv-hoertest/bin/python /home/pi/hoertest/hoertest_gui.py
+Icon=audio-card
+Type=Application
+Terminal=true
