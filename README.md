@@ -6,7 +6,7 @@ A small hearing test with automatic correction for the Raspberry Pi. It plays te
 
 The user interface is available in English and German; switch with **DE / EN** at the top of the window. The choice is saved.
 
-![Start screen](Pictures/Start-screen-hoertest.png)
+![Test window](Pictures/Test-en.png)
 
 ## How it works
 

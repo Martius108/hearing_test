@@ -587,7 +587,7 @@ class HoertestApp:
 
         self.stop_tone()
         self.playing_freq = freq
-        self.stop_event.clear()
+        stop = self.stop_event = threading.Event()
 
         self.update_button_labels(freq)
 
@@ -620,16 +620,17 @@ class HoertestApp:
                     blocksize=N,
                     device=(self.output_device_ref if self.output_device_ref is not None else self.output_device_idx),
                 ) as stream:
-                    while not self.stop_event.is_set():
+                    while not stop.is_set():
                         target_db = self.gain_values[freq].get() + 4.0
                         target_lin = 10 ** (target_db / 20)
                         if current_gain_lin is None:
                             current_gain_lin = target_lin
-                        else:
-                            current_gain_lin += alpha * (target_lin - current_gain_lin)
+                        previous_gain_lin = current_gain_lin
+                        current_gain_lin += alpha * (target_lin - current_gain_lin)
 
                         n = np.arange(N, dtype=np.float32)
-                        wave = np.sin(phase + omega * n) * current_gain_lin
+                        gain = np.linspace(previous_gain_lin, current_gain_lin, N, dtype=np.float32)
+                        wave = np.sin(phase + omega * n) * gain
                         phase = (phase + omega * N) % (2 * np.pi)
 
                         env = fade_in if not did_fade_in else ones
@@ -644,14 +645,15 @@ class HoertestApp:
                         else:
                             out = wave
 
-                        stream.write(encode_for_stream(out, dtype))
+                        if stream.write(encode_for_stream(out, dtype)):
+                            print("Audio underrun")
 
                     # Soft fade-out block (optional, happens when stream closes)
                     try:
                         if did_fade_in:
                             M = edgeN
                             n = np.arange(M, dtype=np.float32)
-                            tail = np.sin(phase + omega * n) * np.linspace(1.0, 0.0, M, dtype=np.float32)
+                            tail = np.sin(phase + omega * n) * np.linspace(current_gain_lin, 0.0, M, dtype=np.float32)
                             if channels >= 2:
                                 if self.selected_channel.get() == "left":
                                     out = np.column_stack((tail, np.zeros_like(tail)))
@@ -705,7 +707,7 @@ class HoertestApp:
         ax.set_ylabel(self.tr("threshold"))
         ax.set_title(self.tr("profile"))
         ax.invert_yaxis()
-        ax.legend()
+        ax.legend(loc="upper right")
         ax.set_xscale("log")
         ax.set_xticks(FREQUENCIES)
         ax.set_xticklabels(["100","250","500","750","1k","2k","3k","4k","5k","6k","7k","8k"])
@@ -893,26 +895,6 @@ class HoertestApp:
             cfg = yaml.safe_load(f) or {}
             cfg.setdefault("filters", {})
 
-        # Master headroom (overall)
-        cfg["filters"].setdefault(
-            "MasterVolume",
-            {"type": "Gain", "parameters": {"gain": 0.0, "mute": False}},
-        )
-        cfg["filters"]["MasterVolume"]["parameters"]["gain"] = float(-abs(headroom))
-
-        # EarGain: bring the reference channel back up to 0 dBFS (cancels the MasterVolume reduction).
-        # The affected channel stays at 0 dB and is boosted via AvgBoost/FreqComp.
-        for key in ("EarGain_L", "EarGain_R"):
-            cfg["filters"].setdefault(
-                key, {"type": "Gain", "parameters": {"gain": 0.0, "mute": False}}
-            )
-        if affected_side == "left":
-            cfg["filters"]["EarGain_L"]["parameters"]["gain"] = 0.0
-            cfg["filters"]["EarGain_R"]["parameters"]["gain"] = float(abs(headroom))
-        else:
-            cfg["filters"]["EarGain_L"]["parameters"]["gain"] = float(abs(headroom))
-            cfg["filters"]["EarGain_R"]["parameters"]["gain"] = 0.0
-
         # Baseline boost as GraphicEqualizer (replaces the former AvgBoost)
         base_key_L = "AvgBoost_L"
         base_key_R = "AvgBoost_R"
@@ -995,6 +977,12 @@ class HoertestApp:
                 mirrored.append(round(val, 2))
             else:
                 mirrored.append(0.0)
+
+        # Both ears get the same attenuation, so the boost stays a boost and nothing clips
+        headroom = round(max(headroom, max(mirrored) + 3.0), 1)
+        cfg["filters"]["MasterVolume"] = {"type": "Gain", "parameters": {"gain": -abs(float(headroom)), "mute": False}}
+        for key in ("EarGain_L", "EarGain_R"):
+            cfg["filters"][key] = {"type": "Gain", "parameters": {"gain": 0.0, "mute": False}}
 
         if affected_side == "left":
             cfg["filters"][freq_key_L]["parameters"]["gains"] = list(residual_list)
