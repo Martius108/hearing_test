@@ -7,6 +7,7 @@ import matplotlib.pyplot as plt
 from matplotlib.widgets import Button
 import yaml
 import re
+import shutil
 import sys
 import subprocess
 import os
@@ -18,6 +19,7 @@ CHANNELS = ["left", "right"]
 CONFIG_PATH = "/home/pi/camilladsp/configs/hifiberry.yml"
 LOSS_THRESHOLD_DB = -40.0
 HEADROOM_DB = 3.0
+BOOST_FACTOR = 0.5  # share of the measured difference that gets boosted (full gain sounds too loud)
 START_LEVEL_DB = -60
 LANG_PATH = os.path.expanduser("~/.hoertest_lang")
 
@@ -34,9 +36,12 @@ TEXTS = {
         "loss_zone": "Hearing loss zone", "expected": "Expected range",
         "volume_hint": "Do not change the system volume during the test.",
         "ref_left": "Use left as reference", "ref_right": "Use right as reference",
-        "original": "{side} (original)", "corrected": "{side} (corrected)",
+        "original": "{side} (original)", "corrected": "{side} (corrected, calculated)",
+        "applied": "✔ Correction for {channel} saved. Close this window to start CamillaDSP with it.",
+        "applied_manual": "✔ Correction for {channel} saved. Restart CamillaDSP to apply it.",
+        "save_failed": "Correction not saved: {msg}",
         "compare_title": "Thresholds: original vs. corrected (reference: {side})",
-        "wanted": "Measured difference", "actual": "Filter response",
+        "wanted": "Target (50 % of the difference)", "actual": "Filter response",
         "gains_title": "Boost for {side} only (reference ear unchanged)",
     },
     "de": {
@@ -50,9 +55,12 @@ TEXTS = {
         "loss_zone": "Hörverlust-Zone", "expected": "Erwarteter Bereich",
         "volume_hint": "Systemlautstärke während des Tests nicht ändern.",
         "ref_left": "Links als Referenz", "ref_right": "Rechts als Referenz",
-        "original": "{side} (original)", "corrected": "{side} (korrigiert)",
+        "original": "{side} (original)", "corrected": "{side} (korrigiert, berechnet)",
+        "applied": "✔ Korrektur für {channel} gespeichert. Fenster schließen, dann startet CamillaDSP damit.",
+        "applied_manual": "✔ Korrektur für {channel} gespeichert. CamillaDSP neu starten, damit sie wirkt.",
+        "save_failed": "Korrektur nicht gespeichert: {msg}",
         "compare_title": "Schwellen: Original vs. Korrektur (Referenz: {side})",
-        "wanted": "Gemessener Unterschied", "actual": "Filterkurve",
+        "wanted": "Ziel (50 % des Unterschieds)", "actual": "Filterkurve",
         "gains_title": "Anhebung nur für {side} (Referenzohr unverändert)",
     },
 }
@@ -449,6 +457,18 @@ def apply_correction(cfg, wanted, affected_side):
     return cfg, gains, attenuation
 
 
+def check_camilla_config(path):
+    """Let CamillaDSP validate a config file; raise and delete the file if it rejects it."""
+    binary = shutil.which("camilladsp") or "/usr/local/bin/camilladsp"
+    if not os.path.exists(binary):
+        print("camilladsp not found, the new config is not validated")
+        return
+    result = subprocess.run([binary, "--check", path], capture_output=True, text=True, timeout=10, check=False)
+    if result.returncode != 0:
+        os.remove(path)
+        raise RuntimeError(f"CamillaDSP rejects the new config: {(result.stdout or result.stderr).strip()}")
+
+
 class HoertestApp:
     def __init__(self, master):
         self.master = master
@@ -460,6 +480,7 @@ class HoertestApp:
         self.start_buttons = {}
         self.tone_thread = None
         self.playing_freq = None
+        self.watch_id = None
         self.stop_event = threading.Event()
         self.levels = {}  # slider values for the audio thread
         self.audio_error = None
@@ -677,7 +698,7 @@ class HoertestApp:
         self.i18n_widgets.append((hint, "volume_hint"))
 
         self.status_label = ttk.Label(self.master, text="", foreground="blue")
-        self.status_label.grid(row=10, column=0, columnspan=5, pady=5)
+        self.status_label.grid(row=10, column=0, columnspan=6, pady=5)
         self.master.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def update_button_labels(self, active_freq):
@@ -698,10 +719,12 @@ class HoertestApp:
     def watch_tone(self):
         if self.audio_error is not None:
             error, self.audio_error = self.audio_error, None
+            if self.playing_freq is not None:
+                self.heard_buttons[self.playing_freq].state(["disabled"])  # no tone, nothing to save
             self.stop_tone()
             self.show_audio_error("stream-open/write", error)
         elif self.playing_freq is not None:
-            self.master.after(200, self.watch_tone)
+            self.watch_id = self.master.after(200, self.watch_tone)
 
     # ---- Audio ----
     def toggle_tone(self, freq):
@@ -803,11 +826,16 @@ class HoertestApp:
         self.tone_thread = threading.Thread(target=stream_loop, daemon=True)
         self.tone_thread.start()
         self.set_status("playing", freq=freq, channel=channel)
-        self.master.after(200, self.watch_tone)
+        self.watch_id = self.master.after(200, self.watch_tone)
 
     def stop_tone(self):
         if self.playing_freq is not None:
             self.stop_event.set()
+            # wait for the stream to close, a hardware device cannot be opened twice
+            self.tone_thread.join(timeout=1)
+            if self.watch_id is not None:
+                self.master.after_cancel(self.watch_id)
+                self.watch_id = None
             self.update_button_labels(None)
             self.playing_freq = None
             self.set_status("stopped")
@@ -828,6 +856,7 @@ class HoertestApp:
             self.plot_results()
 
     def plot_results(self):
+        plt.close("all")  # only one set of result windows
         _, ax = plt.subplots()
         plt.subplots_adjust(bottom=0.28)
         ax.set_xlabel(self.tr("frequency"), labelpad=2)
@@ -863,14 +892,19 @@ class HoertestApp:
                     diffs[f] = round(other - ref, 1)
 
             # Boost only where the other ear hears worse
-            wanted = [max(diffs.get(f, 0.0), 0.0) for f in FREQUENCIES]
+            wanted = [BOOST_FACTOR * max(diffs.get(f, 0.0), 0.0) for f in FREQUENCIES]
 
             try:
                 gains, attenuation = self.write_correction(wanted, affected)
                 print(f"YAML updated: {CONFIG_PATH} (side: {affected}, attenuation: {attenuation} dB)")
-                self.show_correction_plot(wanted, gains, ref_side=ref_side, affected_side=affected)
+                self.set_status(
+                    "applied" if self.camilladsp_auto_stopped else "applied_manual", "green", channel=affected
+                )
             except Exception as e:
                 print(f"YAML update failed: {e}")
+                self.set_status("save_failed", "red", msg=e)
+                return
+            self.show_correction_plot(wanted, gains, ref_side=ref_side, affected_side=affected)
 
         # Buttons at the bottom
         btn_ax1 = plt.axes([0.10, 0.10, 0.35, 0.05])
@@ -937,16 +971,19 @@ class HoertestApp:
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             cfg = yaml.safe_load(f) or {}
         cfg, gains, attenuation = apply_correction(cfg, wanted, affected_side)
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        # write next to the file and swap, so an interrupted write cannot destroy the config
+        target = os.path.realpath(CONFIG_PATH)
+        with open(target + ".tmp", "w", encoding="utf-8") as f:
             yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
+        check_camilla_config(target + ".tmp")
+        os.replace(target + ".tmp", target)
         return gains, attenuation
 
     # ---- End ----
     def on_close(self):
         self.stop_tone()
-        if self.tone_thread:
-            self.tone_thread.join(timeout=2)
         self.restore_camilladsp()
+        plt.close("all")
         self.master.destroy()
 
 
