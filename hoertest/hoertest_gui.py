@@ -866,7 +866,7 @@ class HoertestApp:
         ax.set_ylabel(self.tr("threshold"))
         ax.set_title(self.tr("profile"))
         ax.invert_yaxis()
-        ax.legend(loc="upper right")
+        ax.legend(loc="lower center")
         ax.set_xscale("log")
         ax.set_xticks(FREQUENCIES)
         ax.set_xticklabels(["100","250","500","750","1k","2k","3k","4k","5k","6k","7k","8k"])
