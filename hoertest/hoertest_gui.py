@@ -17,7 +17,6 @@ SAMPLERATE = 48000
 FREQUENCIES = [100, 250, 500, 750, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000]
 CHANNELS = ["left", "right"]
 CONFIG_PATH = "/home/pi/camilladsp/configs/hifiberry.yml"
-LOSS_THRESHOLD_DB = -40.0
 HEADROOM_DB = 3.0
 BOOST_FACTOR = 0.5  # share of the measured difference that gets boosted (full gain sounds too loud)
 START_LEVEL_DB = -60
@@ -33,7 +32,6 @@ TEXTS = {
         "playing": "{freq} Hz playing ({channel})", "stopped": "Tone stopped",
         "saved": "✔ {freq} Hz saved for {channel} at {db:.1f} dB",
         "frequency": "Frequency (Hz)", "threshold": "Hearing threshold (dB)", "profile": "Hearing profile",
-        "loss_zone": "Hearing loss zone", "expected": "Expected range",
         "volume_hint": "Do not change the system volume during the test.",
         "ref_left": "Use left as reference", "ref_right": "Use right as reference",
         "original": "{side} (original)", "corrected": "{side} (corrected, calculated)",
@@ -52,7 +50,6 @@ TEXTS = {
         "playing": "{freq} Hz läuft ({channel})", "stopped": "Ton gestoppt",
         "saved": "✔ {freq} Hz gespeichert für {channel} bei {db:.1f} dB",
         "frequency": "Frequenz (Hz)", "threshold": "Hörschwelle (dB)", "profile": "Hörprofil",
-        "loss_zone": "Hörverlust-Zone", "expected": "Erwarteter Bereich",
         "volume_hint": "Systemlautstärke während des Tests nicht ändern.",
         "ref_left": "Links als Referenz", "ref_right": "Rechts als Referenz",
         "original": "{side} (original)", "corrected": "{side} (korrigiert, berechnet)",
@@ -873,10 +870,6 @@ class HoertestApp:
         ax.set_xscale("log")
         ax.set_xticks(FREQUENCIES)
         ax.set_xticklabels(["100","250","500","750","1k","2k","3k","4k","5k","6k","7k","8k"])
-        ax.axhspan(LOSS_THRESHOLD_DB, 0.0, color="#ffebee", alpha=0.5, zorder=0)
-        ax.axhspan(-93.0, LOSS_THRESHOLD_DB, color="#e8f5e9", alpha=0.35, zorder=0)
-        ax.text(120, LOSS_THRESHOLD_DB + 2, self.tr("loss_zone"), color="#b71c1c", fontsize=9)
-        ax.text(120, -90, self.tr("expected"), color="#1b5e20", fontsize=9)
 
         def use_reference(channel):
             ref_side = channel
@@ -937,10 +930,6 @@ class HoertestApp:
         ax1.set_ylabel(self.tr("threshold"))
         ax1.invert_yaxis()
 
-        # Shade the hearing zones
-        loss_thresh = LOSS_THRESHOLD_DB
-        ax1.axhspan(loss_thresh, 0.0, color="#ffebee", alpha=0.5, zorder=0)   # Hearing loss zone
-        ax1.axhspan(-93.0, loss_thresh, color="#e8f5e9", alpha=0.35, zorder=0) # Expected range
         ax1.legend(loc="best")
 
         # Panel 2: filter gains (show what the filters do)
