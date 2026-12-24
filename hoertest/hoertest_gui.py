@@ -8,6 +8,7 @@ from matplotlib.widgets import Button
 import yaml
 import re
 import shutil
+import signal
 import sys
 import subprocess
 import os
@@ -979,4 +980,17 @@ class HoertestApp:
 if __name__ == "__main__":
     root = tk.Tk()
     app = HoertestApp(root)
+
+    def on_terminal_closed(signum, frame):
+        app.restore_camilladsp()
+        os._exit(0)
+
+    # closing the terminal window would otherwise end the program with CamillaDSP still stopped
+    signal.signal(signal.SIGHUP, on_terminal_closed)
+    signal.signal(signal.SIGTERM, on_terminal_closed)
+
+    def wake_up():
+        root.after(200, wake_up)  # Python handles signals only while it runs code, not inside Tk's wait
+
+    wake_up()
     root.mainloop()
