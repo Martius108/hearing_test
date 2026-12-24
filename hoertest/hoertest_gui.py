@@ -6,7 +6,6 @@ import threading
 import matplotlib.pyplot as plt
 from matplotlib.widgets import Button
 import yaml
-import math
 import re
 import sys
 import subprocess
@@ -18,8 +17,8 @@ FREQUENCIES = [100, 250, 500, 750, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 800
 CHANNELS = ["left", "right"]
 CONFIG_PATH = "/home/pi/camilladsp/configs/hifiberry.yml"
 LOSS_THRESHOLD_DB = -40.0
-MIRROR_SCALE = 0.6
-MAX_REF_MIRROR_DB = 9.0
+HEADROOM_DB = 3.0
+START_LEVEL_DB = -60
 LANG_PATH = os.path.expanduser("~/.hoertest_lang")
 
 # All texts shown in the windows
@@ -33,11 +32,12 @@ TEXTS = {
         "saved": "✔ {freq} Hz saved for {channel} at {db:.1f} dB",
         "frequency": "Frequency (Hz)", "threshold": "Hearing threshold (dB)", "profile": "Hearing profile",
         "loss_zone": "Hearing loss zone", "expected": "Expected range",
+        "volume_hint": "Do not change the system volume during the test.",
         "ref_left": "Use left as reference", "ref_right": "Use right as reference",
         "original": "{side} (original)", "corrected": "{side} (corrected)",
         "compare_title": "Thresholds: original vs. corrected (reference: {side})",
-        "base_boost": "Base boost (broadband)", "fine": "Fine correction", "total": "Total correction",
-        "gains_title": "Filter gains (applied to: {side})",
+        "wanted": "Measured difference", "actual": "Filter response",
+        "gains_title": "Boost for {side} only (reference ear unchanged)",
     },
     "de": {
         "title": "Hörtest für Autokorrektur", "channel": "Kanal:", "language": "Sprache:",
@@ -48,11 +48,12 @@ TEXTS = {
         "saved": "✔ {freq} Hz gespeichert für {channel} bei {db:.1f} dB",
         "frequency": "Frequenz (Hz)", "threshold": "Hörschwelle (dB)", "profile": "Hörprofil",
         "loss_zone": "Hörverlust-Zone", "expected": "Erwarteter Bereich",
+        "volume_hint": "Systemlautstärke während des Tests nicht ändern.",
         "ref_left": "Links als Referenz", "ref_right": "Rechts als Referenz",
         "original": "{side} (original)", "corrected": "{side} (korrigiert)",
         "compare_title": "Schwellen: Original vs. Korrektur (Referenz: {side})",
-        "base_boost": "Grundanhebung (Breitband)", "fine": "Feinkorrektur", "total": "Gesamtkorrektur",
-        "gains_title": "Filter-Gains (angewendet: {side})",
+        "wanted": "Gemessener Unterschied", "actual": "Filterkurve",
+        "gains_title": "Anhebung nur für {side} (Referenzohr unverändert)",
     },
 }
 
@@ -348,6 +349,106 @@ def log_audio_environment():
         print(f"Device query failed: {e}")
     print("=== End Audio Runtime Diagnostics ===")
 
+def _peaking_db(freqs, f0, bandwidth, gain, fs=SAMPLERATE):
+    """Response in dB of one peaking biquad (RBJ cookbook, as used by CamillaDSP)."""
+    z = np.exp(-2j * np.pi * np.asarray(freqs, dtype=float) / fs)
+    w0 = 2 * np.pi * f0 / fs
+    alpha = np.sin(w0) * np.sinh(np.log(2) / 2 * bandwidth * w0 / np.sin(w0))
+    a = 10 ** (gain / 40)
+    num = (1 + alpha * a) - 2 * np.cos(w0) * z + (1 - alpha * a) * z * z
+    den = (1 + alpha / a) - 2 * np.cos(w0) * z + (1 - alpha / a) * z * z
+    return 20 * np.log10(np.abs(num / den))
+
+
+# One peaking filter per measured frequency, as wide as the distance to its neighbours (octaves)
+# 1.5x the point spacing keeps the curve smooth between the measured frequencies
+BANDWIDTHS = 1.5 * np.gradient(np.log2(FREQUENCIES))
+
+
+def response_db(gains, freqs):
+    return sum(_peaking_db(freqs, f0, bw, g) for f0, bw, g in zip(FREQUENCIES, BANDWIDTHS, gains))
+
+
+def solve_gains(wanted):
+    """Filter gains whose combined response hits the wanted boost at every measured frequency."""
+    wanted = np.asarray(wanted, dtype=float)
+    gains = wanted * 0.5
+    for _ in range(20):
+        now = response_db(gains, FREQUENCIES)
+        jacobian = np.column_stack(
+            [(response_db(gains + 0.01 * unit, FREQUENCIES) - now) / 0.01 for unit in np.eye(len(gains))]
+        )
+        gains = gains + np.linalg.solve(jacobian, wanted - now)
+    return gains
+
+
+def is_passthrough_mixer(mixer):
+    """True for a stereo mixer that copies every channel unchanged."""
+    channels = mixer.get("channels", {})
+    mapping = mixer.get("mapping", [])
+    return (
+        channels.get("in") == channels.get("out") == len(mapping) == 2
+        and all(
+            not m.get("mute")
+            and len(m.get("sources", [])) == 1
+            and m["sources"][0].get("channel") == m.get("dest")
+            and m["sources"][0].get("gain", 0) == 0
+            and not m["sources"][0].get("mute")
+            and not m["sources"][0].get("inverted")
+            for m in mapping
+        )
+    )
+
+
+def apply_correction(cfg, wanted, affected_side):
+    """Replace the correction in a CamillaDSP config. Only the affected ear is boosted."""
+    managed = ("MasterVolume", "EarGain_", "AvgBoost_", "FreqComp_", "Corr_")
+    cfg = dict(cfg)
+    filters = {k: v for k, v in (cfg.get("filters") or {}).items() if not k.startswith(managed)}
+    mixers = {k: v for k, v in (cfg.get("mixers") or {}).items() if not is_passthrough_mixer(v)}
+    pipeline = []
+    for step in cfg.get("pipeline") or []:
+        if step.get("type") == "Mixer" and step.get("name") not in mixers:
+            continue
+        if step.get("type") == "Filter":
+            names = [n for n in step.get("names", []) if not n.startswith(managed)]
+            if not names:
+                continue
+            step = {**step, "names": names}
+        pipeline.append(step)
+
+    gains = solve_gains(wanted)
+    peak = float(np.max(response_db(gains, np.geomspace(20, 20000, 2000))))
+    attenuation = round(max(peak, 0.0) + HEADROOM_DB, 1)
+    filters["MasterVolume"] = {"type": "Gain", "parameters": {"gain": -attenuation, "mute": False}}
+    pipeline.append({"type": "Filter", "channels": [0, 1], "names": ["MasterVolume"]})
+
+    names = []
+    for freq, bandwidth, gain in zip(FREQUENCIES, BANDWIDTHS, gains):
+        if abs(gain) < 0.05:
+            continue
+        names.append(f"Corr_{freq}")
+        filters[names[-1]] = {
+            "type": "Biquad",
+            "parameters": {
+                "type": "Peaking",
+                "freq": float(freq),
+                "bandwidth": round(float(bandwidth), 4),
+                "gain": round(float(gain), 2),
+            },
+        }
+    if names:
+        channel = CHANNELS.index(affected_side)
+        pipeline.append({"type": "Filter", "channels": [channel], "names": names})
+
+    cfg["filters"], cfg["pipeline"] = filters, pipeline
+    if mixers:
+        cfg["mixers"] = mixers
+    else:
+        cfg.pop("mixers", None)
+    return cfg, gains, attenuation
+
+
 class HoertestApp:
     def __init__(self, master):
         self.master = master
@@ -360,6 +461,9 @@ class HoertestApp:
         self.tone_thread = None
         self.playing_freq = None
         self.stop_event = threading.Event()
+        self.levels = {}  # slider values for the audio thread
+        self.audio_error = None
+        self.heard_buttons = {}
         self.selected_channel = tk.StringVar(value="left")
         self.results = {ch: {} for ch in CHANNELS}
         self.output_device_idx = None
@@ -526,7 +630,9 @@ class HoertestApp:
         channel_label.grid(row=0, column=0, sticky="w", padx=6)
         self.i18n_widgets.append((channel_label, "channel"))
         for i, ch in enumerate(CHANNELS):
-            radio = ttk.Radiobutton(self.master, variable=self.selected_channel, value=ch)
+            radio = ttk.Radiobutton(
+                self.master, variable=self.selected_channel, value=ch, command=self.change_channel
+            )
             radio.grid(row=0, column=i + 1, sticky="w", padx=6)
             self.i18n_widgets.append((radio, ch))
 
@@ -544,7 +650,9 @@ class HoertestApp:
 
             ttk.Label(self.master, text=f"{freq} Hz").grid(row=row, column=col)
             scale = ttk.Scale(self.master, from_=-15, to=-93, orient="vertical", length=250)
-            scale.set(-60)
+            scale.set(START_LEVEL_DB)
+            self.levels[freq] = START_LEVEL_DB
+            scale.config(command=lambda value, f=freq: self.levels.__setitem__(f, float(value)))
             scale.grid(row=row + 1, column=col, padx=5, sticky="ns")
             self.gain_values[freq] = scale
 
@@ -552,16 +660,21 @@ class HoertestApp:
             btn.grid(row=row + 2, column=col, pady=2, sticky="ew")
             self.start_buttons[freq] = btn
 
-
             btn_heard = ttk.Button(self.master, command=lambda f=freq: self.save_threshold(f))
             self.i18n_widgets.append((btn_heard, "heard"))
             btn_heard.grid(row=row + 3, column=col, pady=2, sticky="ew")
+            btn_heard.state(["disabled"])  # enabled once the tone has been played
+            self.heard_buttons[freq] = btn_heard
 
         # Let the content follow the window size
         for col in range(6):
             self.master.columnconfigure(col, weight=1)
         for row in (2, 6):  # slider rows
             self.master.rowconfigure(row, weight=1)
+
+        hint = ttk.Label(self.master)
+        hint.grid(row=9, column=0, columnspan=6, pady=(5, 0))
+        self.i18n_widgets.append((hint, "volume_hint"))
 
         self.status_label = ttk.Label(self.master, text="", foreground="blue")
         self.status_label.grid(row=10, column=0, columnspan=5, pady=5)
@@ -573,6 +686,22 @@ class HoertestApp:
                 button.config(text="■ Stop")
             else:
                 button.config(text="▶ Start")
+
+    def change_channel(self):
+        """Start the other ear from scratch, without the slider positions of the previous one."""
+        self.stop_tone()
+        for freq, scale in self.gain_values.items():
+            scale.set(START_LEVEL_DB)
+            self.levels[freq] = START_LEVEL_DB
+            self.heard_buttons[freq].state(["disabled"])
+
+    def watch_tone(self):
+        if self.audio_error is not None:
+            error, self.audio_error = self.audio_error, None
+            self.stop_tone()
+            self.show_audio_error("stream-open/write", error)
+        elif self.playing_freq is not None:
+            self.master.after(200, self.watch_tone)
 
     # ---- Audio ----
     def toggle_tone(self, freq):
@@ -587,6 +716,8 @@ class HoertestApp:
 
         self.stop_tone()
         self.playing_freq = freq
+        self.audio_error = None
+        self.heard_buttons[freq].state(["!disabled"])
         stop = self.stop_event = threading.Event()
 
         self.update_button_labels(freq)
@@ -594,6 +725,7 @@ class HoertestApp:
         def stream_loop():
             samplerate = self.stream_samplerate
             channels = self.stream_channels
+            left = channel == "left"
             dtype = self.stream_dtype
             block_dur = 0.1
             N = int(samplerate * block_dur)
@@ -621,7 +753,7 @@ class HoertestApp:
                     device=(self.output_device_ref if self.output_device_ref is not None else self.output_device_idx),
                 ) as stream:
                     while not stop.is_set():
-                        target_db = self.gain_values[freq].get() + 4.0
+                        target_db = self.levels[freq] + 4.0
                         target_lin = 10 ** (target_db / 20)
                         if current_gain_lin is None:
                             current_gain_lin = target_lin
@@ -638,7 +770,7 @@ class HoertestApp:
                         wave *= env
 
                         if channels >= 2:
-                            if self.selected_channel.get() == "left":
+                            if left:
                                 out = np.column_stack((wave, np.zeros_like(wave)))
                             else:
                                 out = np.column_stack((np.zeros_like(wave), wave))
@@ -655,7 +787,7 @@ class HoertestApp:
                             n = np.arange(M, dtype=np.float32)
                             tail = np.sin(phase + omega * n) * np.linspace(current_gain_lin, 0.0, M, dtype=np.float32)
                             if channels >= 2:
-                                if self.selected_channel.get() == "left":
+                                if left:
                                     out = np.column_stack((tail, np.zeros_like(tail)))
                                 else:
                                     out = np.column_stack((np.zeros_like(tail), tail))
@@ -666,11 +798,12 @@ class HoertestApp:
                         pass
 
             except Exception as e:
-                self.show_audio_error("stream-open/write", e)
+                self.audio_error = e
 
         self.tone_thread = threading.Thread(target=stream_loop, daemon=True)
         self.tone_thread.start()
         self.set_status("playing", freq=freq, channel=channel)
+        self.master.after(200, self.watch_tone)
 
     def stop_tone(self):
         if self.playing_freq is not None:
@@ -729,36 +862,13 @@ class HoertestApp:
                 if ref is not None and other is not None:
                     diffs[f] = round(other - ref, 1)
 
-            # Interpolate onto the EQ centers
-            centers = FREQUENCIES
-            diffs_on_centers = self._interp_dict_to_centers(diffs, centers)
-
-            # Broadband base: positive diffs only (boost), heavily smoothed in log space, comb structure
-            posdiff = {c: max(diffs_on_centers[c], 0.0) for c in centers}
-            baseline_raw = self._smooth_positive(posdiff, passes=1)
-            baseline = {c: round(min(baseline_raw[c], posdiff[c]), 1) for c in centers}
-            residual = {c: round(posdiff[c] - baseline[c], 1) for c in centers}
-
-            # Headroom: maximum positive net boost + 3 dB
-            max_pos = max([baseline[c] + residual[c] for c in centers] + [0.0])
-            headroom = round(max_pos + 3.0, 1)
-            
-            print(f"Baseline (broadband) for {affected}: {baseline}")
-            print(f"Residual (comb) for {affected}: {residual}")
-            print(f"Total headroom: {headroom} dB")
+            # Boost only where the other ear hears worse
+            wanted = [max(diffs.get(f, 0.0), 0.0) for f in FREQUENCIES]
 
             try:
-                self.update_freqcomp_dual(
-                    baseline_gains=baseline,
-                    residual_gains=residual,
-                    affected_side=affected,
-                    fmin=100.0,
-                    fmax=8000.0,
-                    n_bands=12,
-                    headroom=headroom,
-                )
-                print(f"YAML updated: {CONFIG_PATH} (side: {affected})")
-                self.show_correction_plot(baseline, residual, ref_side=ref_side, affected_side=affected)
+                gains, attenuation = self.write_correction(wanted, affected)
+                print(f"YAML updated: {CONFIG_PATH} (side: {affected}, attenuation: {attenuation} dB)")
+                self.show_correction_plot(wanted, gains, ref_side=ref_side, affected_side=affected)
             except Exception as e:
                 print(f"YAML update failed: {e}")
 
@@ -770,43 +880,25 @@ class HoertestApp:
         btn_ax2 = plt.axes([0.55, 0.10, 0.35, 0.05])
         btn2 = Button(btn_ax2, self.tr("ref_right"))
         btn2.on_clicked(lambda event: use_reference("right"))
+        self.plot_buttons = (btn1, btn2)  # matplotlib drops widgets without a reference
 
         plt.show()
 
     # ---- Correction plot ----
-    def show_correction_plot(self, baseline, residual, ref_side, affected_side):
+    def show_correction_plot(self, wanted, gains, ref_side, affected_side):
         centers = FREQUENCIES
-
-        # Lists in center order
-        baseline_list = [float(baseline.get(f, 0.0)) for f in centers]
-        residual_list = [float(residual.get(f, 0.0)) for f in centers]
-        net_list = [round(b + r, 1) for b, r in zip(baseline_list, residual_list)]
-        #zeros = [0.0] * len(centers)
-
-        # Original thresholds
-        orig_left = [self.results["left"].get(f, None) for f in centers]
-        orig_right = [self.results["right"].get(f, None) for f in centers]
-
-        # Corrected thresholds: affected side minus net gain
-        if affected_side == "left":
-            corr_left = [None if v is None else round(v - g, 1) for v, g in zip(orig_left, net_list)]
-            corr_right = orig_right[:]  # unchanged
-            #net_left, net_right = net_list, zeros
-        else:
-            corr_right = [None if v is None else round(v - g, 1) for v, g in zip(orig_right, net_list)]
-            corr_left = orig_left[:]
-            #net_left, net_right = zeros, net_list
+        orig = {ch: [self.results[ch][f] for f in centers] for ch in CHANNELS}
+        # Calculated (not measured) thresholds of the affected ear with the filters applied
+        corrected = [v - g for v, g in zip(orig[affected_side], response_db(gains, centers))]
 
         _, (ax1, ax2) = plt.subplots(2, 1, sharex=True, figsize=(9, 8))
         plt.subplots_adjust(hspace=0.26, bottom=0.08)
 
         # Panel 1: original vs. corrected (audiogram)
-        ax1.plot(centers, orig_left, marker="o", label=self.tr("original", side=self.tr("left")))
-        ax1.plot(centers, orig_right, marker="o", label=self.tr("original", side=self.tr("right")))
-        if affected_side == "left":
-            ax1.plot(centers, corr_left, marker="o", linestyle="--", linewidth=2.0, label=self.tr("corrected", side=self.tr("left")))
-        else:
-            ax1.plot(centers, corr_right, marker="o", linestyle="--", linewidth=2.0, label=self.tr("corrected", side=self.tr("right")))
+        for ch in CHANNELS:
+            ax1.plot(centers, orig[ch], marker="o", label=self.tr("original", side=self.tr(ch)))
+        ax1.plot(centers, corrected, marker="o", linestyle="--", linewidth=2.0,
+                 label=self.tr("corrected", side=self.tr(affected_side)))
         ax1.set_title(self.tr("compare_title", side=self.tr(ref_side)))
         ax1.set_ylabel(self.tr("threshold"))
         ax1.invert_yaxis()
@@ -818,9 +910,9 @@ class HoertestApp:
         ax1.legend(loc="best")
 
         # Panel 2: filter gains (show what the filters do)
-        ax2.plot(centers, baseline_list, marker="s", label=self.tr("base_boost"))
-        ax2.plot(centers, residual_list, marker="^", label=self.tr("fine"))
-        ax2.plot(centers, net_list, marker="o", linewidth=2.0, label=self.tr("total"))
+        curve = np.geomspace(min(centers), max(centers), 500)
+        ax2.plot(centers, wanted, "o", label=self.tr("wanted"))
+        ax2.plot(curve, response_db(gains, curve), label=self.tr("actual"))
         ax2.set_title(self.tr("gains_title", side=self.tr(affected_side)))
         ax2.set_xlabel(self.tr("frequency"))
         ax2.set_ylabel("Gain (dB)")
@@ -840,168 +932,20 @@ class HoertestApp:
 
         plt.show()
 
-    # ---- Helpers: EQ centers, interpolation and smoothing ----
-    def _geq_centers(self, n_bands, fmin, fmax):
-        return [fmin * (fmax / fmin) ** (i / (n_bands - 1)) for i in range(n_bands)]
-
-    def _interp_dict_to_centers(self, measured_dict, centers):
-        # Interpolate measured_dict (freq->gain) logarithmically onto the centers
-        if not measured_dict:
-            return {c: 0.0 for c in centers}
-        pts = sorted(measured_dict.items())
-        xs = [math.log10(f) for f, _ in pts]
-        ys = [g for _, g in pts]
-
-        def interp_log(x):
-            if x <= xs[0]:
-                return ys[0]
-            if x >= xs[-1]:
-                return ys[-1]
-            for i in range(1, len(xs)):
-                if x <= xs[i]:
-                    x0, x1 = xs[i - 1], xs[i]
-                    y0, y1 = ys[i - 1], ys[i]
-                    t = (x - x0) / (x1 - x0)
-                    return y0 + t * (y1 - y0)
-            return ys[-1]
-
-        out = {}
-        for c in centers:
-            out[c] = round(float(interp_log(math.log10(c))), 1)
-        return out
-
-    def _smooth_positive(self, gains_on_centers, passes=2):
-        # Keep positive values only, then smooth repeatedly (logical moving average)
-        centers = sorted(gains_on_centers.keys())
-        vals = np.array([max(gains_on_centers[c], 0.0) for c in centers], dtype=float)
-        if len(vals) >= 3:
-            kernel = np.array([1, 2, 1], dtype=float) / 4.0
-            for _ in range(passes):
-                pad = np.pad(vals, (1, 1), mode='constant', constant_values=0.0)
-                vals = np.convolve(pad, kernel, mode='valid')
-        return {c: float(np.round(v, 1)) for c, v in zip(centers, vals)}
-
     # ---- YAML update ----
-    def update_freqcomp_dual(self, baseline_gains, residual_gains, affected_side,
-                             fmin=100.0, fmax=8000.0, n_bands=12, headroom=6.0):
-        centers = FREQUENCIES
-
-        # In the correct order of the centers
-        baseline_list = [round(float(baseline_gains.get(c, 0.0)), 2) for c in centers]
-        residual_list = [round(float(residual_gains.get(c, 0.0)), 2) for c in centers]
-        zeros = [0.0] * n_bands
-
+    def write_correction(self, wanted, affected_side):
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             cfg = yaml.safe_load(f) or {}
-            cfg.setdefault("filters", {})
-
-        # Baseline boost as GraphicEqualizer (replaces the former AvgBoost)
-        base_key_L = "AvgBoost_L"
-        base_key_R = "AvgBoost_R"
-        gains_L = baseline_list if affected_side == "left" else zeros
-        gains_R = baseline_list if affected_side == "right" else zeros
-        cfg["filters"][base_key_L] = {
-            "type": "BiquadCombo",
-            "parameters": {
-                "type": "GraphicEqualizer",
-                "freq_min": float(fmin),
-                "freq_max": float(fmax),
-                "gains": list(gains_L)
-            },
-        }
-        cfg["filters"][base_key_R] = {
-            "type": "BiquadCombo",
-            "parameters": {
-                "type": "GraphicEqualizer",
-                "freq_min": float(fmin),
-                "freq_max": float(fmax),
-                "gains": list(gains_R)
-            },
-        }
-
-        # Residual correction (comb structure)
-        freq_key_L = "FreqComp_L"
-        freq_key_R = "FreqComp_R"
-        cfg["filters"].setdefault(
-            freq_key_L,
-            {
-                "type": "BiquadCombo",
-                "parameters": {
-                    "type": "GraphicEqualizer",
-                    "freq_min": float(fmin),
-                    "freq_max": float(fmax),
-                    "gains": [0.0] * n_bands,
-                },
-            },
-        )
-        cfg["filters"].setdefault(
-            freq_key_R,
-            {
-                "type": "BiquadCombo",
-                "parameters": {
-                    "type": "GraphicEqualizer",
-                    "freq_min": float(fmin),
-                    "freq_max": float(fmax),
-                    "gains": [0.0] * n_bands,
-                },
-            },
-        )
-
-        # Mirror correction: reference side according to its own loss relative to the mid band
-        ref_side = "right" if affected_side == "left" else "left"
-        mirror_mask = [(c in (100, 250)) or (c >= 4000) for c in centers]
-
-        # 1) Mid-band reference of the reference ear (250..2000 Hz)
-        mid_band = [250, 500, 750, 1000, 2000]
-        ref_vals = self.results.get(ref_side, {})
-        mid_vals = [ref_vals[f] for f in mid_band if f in ref_vals]
-        ref_mid = float(np.mean(mid_vals)) if mid_vals else -60.0  # Fallback if values are missing
-
-        # 2) Own loss relative to the mid band (only deterioration counts as positive)
-        ref_def = {}
-        for f in FREQUENCIES:
-            v = ref_vals.get(f)
-            if v is not None:
-                ref_def[f] = max(0.0, v - ref_mid)
-
-        # 3) Map onto the centers and smooth
-        ref_def_centers = self._interp_dict_to_centers(ref_def, centers)
-        ref_def_smooth = self._smooth_positive(ref_def_centers, passes=1)
-
-        # 4) Apply mask and scaling
-        mirrored = []
-        for c, mask in zip(centers, mirror_mask):
-            if mask:
-                val = float(ref_def_smooth[c]) * MIRROR_SCALE
-                val = max(0.0, min(val, MAX_REF_MIRROR_DB))
-                mirrored.append(round(val, 2))
-            else:
-                mirrored.append(0.0)
-
-        # Both ears get the same attenuation, so the boost stays a boost and nothing clips
-        headroom = round(max(headroom, max(mirrored) + 3.0), 1)
-        cfg["filters"]["MasterVolume"] = {"type": "Gain", "parameters": {"gain": -abs(float(headroom)), "mute": False}}
-        for key in ("EarGain_L", "EarGain_R"):
-            cfg["filters"][key] = {"type": "Gain", "parameters": {"gain": 0.0, "mute": False}}
-
-        if affected_side == "left":
-            cfg["filters"][freq_key_L]["parameters"]["gains"] = list(residual_list)
-            cfg["filters"][freq_key_R]["parameters"]["gains"] = list(mirrored)
-        else:
-            cfg["filters"][freq_key_L]["parameters"]["gains"] = list(mirrored)
-            cfg["filters"][freq_key_R]["parameters"]["gains"] = list(residual_list)
-
+        cfg, gains, attenuation = apply_correction(cfg, wanted, affected_side)
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
             yaml.safe_dump(cfg, f, sort_keys=False, allow_unicode=True)
-
-        print(
-            f"YAML written: Baseline->AvgBoost_L/AvgBoost_R (GEQ), Residual->FreqComp_{'L' if affected_side=='left' else 'R'}, "
-            f"Headroom: {headroom} dB"
-        )
+        return gains, attenuation
 
     # ---- End ----
     def on_close(self):
         self.stop_tone()
+        if self.tone_thread:
+            self.tone_thread.join(timeout=2)
         self.restore_camilladsp()
         self.master.destroy()
 

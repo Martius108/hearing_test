@@ -11,9 +11,9 @@ The user interface is available in English and German; switch with **DE / EN** a
 ## How it works
 
 1. Choose the left or right ear.
-2. For each of the 12 frequencies (100 Hz to 8 kHz), press **Start**, move the slider to the quietest level you can still hear and press **Audible**.
+2. Do not change the system volume during the test. For each of the 12 frequencies (100 Hz to 8 kHz), press **Start**, move the slider to the quietest level you can still hear and press **Audible** (active once the tone has been started).
 3. When both ears are complete, a chart shows both hearing profiles.
-4. Pick the reference ear. The other ear is corrected towards it: a smoothed broadband boost plus a fine correction per band. The overall level is lowered first to keep headroom.
+4. Pick the reference ear. Only the other ear is boosted, where it hears worse: up to 12 peaking filters are calculated so that their combined response matches the measured difference. Both ears are attenuated by the same amount to keep headroom.
 5. The result is written to the CamillaDSP configuration and shown in a second chart.
 
 CamillaDSP is stopped automatically during the test and started again when you close the window.
