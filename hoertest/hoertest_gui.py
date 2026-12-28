@@ -4,7 +4,7 @@ import numpy as np
 import sounddevice as sd
 import threading
 import matplotlib.pyplot as plt
-from matplotlib.widgets import Button
+from matplotlib.widgets import Button, Slider
 import yaml
 import re
 import shutil
@@ -19,7 +19,7 @@ FREQUENCIES = [100, 250, 500, 750, 1000, 2000, 3000, 4000, 5000, 6000, 7000, 800
 CHANNELS = ["left", "right"]
 CONFIG_PATH = "/home/pi/camilladsp/configs/hifiberry.yml"
 HEADROOM_DB = 3.0
-BOOST_FACTOR = 0.5  # share of the measured difference that gets boosted (full gain sounds too loud)
+BOOST_FACTOR = 0.5  # default share of the measured difference that gets boosted (full gain often sounds too loud); adjustable in the chart in 10 % steps
 START_LEVEL_DB = -60
 LANG_PATH = os.path.expanduser("~/.hoertest_lang")
 
@@ -40,7 +40,8 @@ TEXTS = {
         "applied_manual": "✔ Correction for {channel} saved. Restart CamillaDSP to apply it.",
         "save_failed": "Correction not saved: {msg}",
         "compare_title": "Thresholds: original vs. corrected (reference: {side})",
-        "wanted": "Target (50 % of the difference)", "actual": "Filter response",
+        "wanted": "Target ({pct} % of the difference)", "actual": "Filter response",
+        "boost_label": "Boost (% of difference)",
         "gains_title": "Boost for {side} only (reference ear unchanged)",
     },
     "de": {
@@ -58,7 +59,8 @@ TEXTS = {
         "applied_manual": "✔ Korrektur für {channel} gespeichert. CamillaDSP neu starten, damit sie wirkt.",
         "save_failed": "Korrektur nicht gespeichert: {msg}",
         "compare_title": "Schwellen: Original vs. Korrektur (Referenz: {side})",
-        "wanted": "Ziel (50 % des Unterschieds)", "actual": "Filterkurve",
+        "wanted": "Ziel ({pct} % des Unterschieds)", "actual": "Filterkurve",
+        "boost_label": "Anhebung (% des Unterschieds)",
         "gains_title": "Anhebung nur für {side} (Referenzohr unverändert)",
     },
 }
@@ -856,7 +858,7 @@ class HoertestApp:
     def plot_results(self):
         plt.close("all")  # only one set of result windows
         _, ax = plt.subplots()
-        plt.subplots_adjust(bottom=0.28)
+        plt.subplots_adjust(bottom=0.34)
         ax.set_xlabel(self.tr("frequency"), labelpad=2)
         x = FREQUENCIES
         y_left = [self.results["left"].get(f, None) for f in x]
@@ -886,7 +888,8 @@ class HoertestApp:
                     diffs[f] = round(other - ref, 1)
 
             # Boost only where the other ear hears worse
-            wanted = [BOOST_FACTOR * max(diffs.get(f, 0.0), 0.0) for f in FREQUENCIES]
+            factor = self.boost_slider.val / 100.0
+            wanted = [factor * max(diffs.get(f, 0.0), 0.0) for f in FREQUENCIES]
 
             try:
                 gains, attenuation = self.write_correction(wanted, affected)
@@ -898,7 +901,12 @@ class HoertestApp:
                 print(f"YAML update failed: {e}")
                 self.set_status("save_failed", "red", msg=e)
                 return
-            self.show_correction_plot(wanted, gains, ref_side=ref_side, affected_side=affected)
+            self.show_correction_plot(wanted, gains, factor, ref_side=ref_side, affected_side=affected)
+
+        # Boost slider (0-100 % of the difference, 10 % steps)
+        slider_ax = plt.axes([0.30, 0.19, 0.55, 0.04])
+        self.boost_slider = Slider(slider_ax, self.tr("boost_label"), 0, 100,
+                                   valinit=round(BOOST_FACTOR * 100), valstep=10, valfmt="%d %%")
 
         # Buttons at the bottom
         btn_ax1 = plt.axes([0.10, 0.10, 0.35, 0.05])
@@ -913,7 +921,7 @@ class HoertestApp:
         plt.show()
 
     # ---- Correction plot ----
-    def show_correction_plot(self, wanted, gains, ref_side, affected_side):
+    def show_correction_plot(self, wanted, gains, factor, ref_side, affected_side):
         centers = FREQUENCIES
         orig = {ch: [self.results[ch][f] for f in centers] for ch in CHANNELS}
         # Calculated (not measured) thresholds of the affected ear with the filters applied
@@ -935,7 +943,7 @@ class HoertestApp:
 
         # Panel 2: filter gains (show what the filters do)
         curve = np.geomspace(min(centers), max(centers), 500)
-        ax2.plot(centers, wanted, "o", label=self.tr("wanted"))
+        ax2.plot(centers, wanted, "o", label=self.tr("wanted", pct=round(factor * 100)))
         ax2.plot(curve, response_db(gains, curve), label=self.tr("actual"))
         ax2.set_title(self.tr("gains_title", side=self.tr(affected_side)))
         ax2.set_xlabel(self.tr("frequency"))
